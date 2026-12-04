@@ -181,9 +181,23 @@ class UEResolver:
                             continue
                         if name == "bSingleInstance" and not (prop.type == "bool" or prop.is_bitfield):
                             continue
-                        if name == "OscillationDuration" and prop.type not in ("float", "double"):
+                        if name in ("OscillationDuration", "CustomTimeDilation", "TickInterval", "Amplitude", "Frequency") and (
+                            prop.is_bitfield or prop.type not in ("float", "double")
+                        ):
                             continue
                         if name == "RowStruct" and not ("*" in prop.type or "UScriptStruct" in prop.type):
+                            continue
+                        if name == "AttachSocketName" and prop.type != "FName":
+                            continue
+                        if name == "AttachmentReplication" and (prop.is_bitfield or prop.size < 0x30):
+                            continue
+                        if name == "BrushType" and (prop.is_bitfield or not any(tc in prop.type for tc in ("E_", "EBrushType", "uint8_t"))):
+                            continue
+                        if name == "AutoLoad" and not (prop.type == "bool" or prop.is_bitfield):
+                            continue
+                        if name == "ComponentClass" and not ("TSubclassOf" in prop.type or "UClass*" in prop.type or "*" in prop.type):
+                            continue
+                        if name == "ComponentTemplate" and "*" not in prop.type:
                             continue
                         used_names.add(name)
                         resolved[prop.hash_key] = name

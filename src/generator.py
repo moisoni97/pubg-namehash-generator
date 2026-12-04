@@ -67,6 +67,8 @@ class NameHashGenerator:
         ue_resolver = UEResolver(self.ue4_reference_path)
 
         prev_structs: Dict[str, StructInfo] = {}
+        prev_usmap_resolved: Dict[str, str] = {}
+        prev_ue_resolved: Dict[str, str] = {}
         prev_resolved: Dict[str, str] = {}
         if self.previous_sdk_path and os.path.exists(self.previous_sdk_path):
             print(f"\n[2/6] Parsing Previous SDK: {os.path.basename(self.previous_sdk_path)}...")
@@ -74,8 +76,10 @@ class NameHashGenerator:
             print(f"      Parsed {len(prev_structs)} structs from Previous SDK.")
 
             if usmap_structs:
-                prev_resolved = diff_usmap_to_sdk(usmap_structs, prev_structs, self.base_map)
-            prev_resolved.update(ue_resolver.resolve_engine_structs(prev_structs))
+                prev_usmap_resolved = diff_usmap_to_sdk(usmap_structs, prev_structs, self.base_map)
+            prev_ue_resolved = ue_resolver.resolve_engine_structs(prev_structs)
+            prev_resolved = dict(prev_usmap_resolved)
+            prev_resolved.update(prev_ue_resolved)
             print(f"      Resolved {len(prev_resolved)} properties for Previous SDK from USMAP/BaseMap/UEResolver.")
 
         print(f"\n[3/6] Parsing Latest SDK: {os.path.basename(self.latest_sdk_path)}...")
@@ -100,8 +104,9 @@ class NameHashGenerator:
             self.previous_output_map.pop(h, None)
 
         known_combined = dict(self.base_map)
+        known_combined.update(prev_usmap_resolved)
         known_combined.update(self.previous_output_map)
-        known_combined.update(prev_resolved)
+        known_combined.update(prev_ue_resolved)
 
         differ = StructDiffer(prev_structs, latest_structs, known_combined)
         diff_resolved = differ.run_diff()
@@ -119,8 +124,9 @@ class NameHashGenerator:
 
         self.all_mappings = {}
         self.all_mappings.update(self.base_map)
+        self.all_mappings.update(prev_usmap_resolved)
         self.all_mappings.update(self.previous_output_map)
-        self.all_mappings.update(prev_resolved)
+        self.all_mappings.update(prev_ue_resolved)
         self.all_mappings.update(differ.prev_resolved_mappings)
         self.all_mappings.update(self.latest_mappings)
 

@@ -156,6 +156,7 @@ class StructDiffer:
             return False
 
         def norm_obf_generic(t: str) -> str:
+            t = self._canonicalize_dumper_type(t)
             return re.sub(r"_[0-9a-fA-F]{10}", "_OBF", t)
 
         # Stage 1: Pair structs that share a unique known resolved name (or where one side is de-obfuscated to that name)
@@ -468,12 +469,29 @@ class StructDiffer:
                 return cand
         return None
 
+    @staticmethod
+    def _canonicalize_dumper_type(t: str) -> str:
+        t = t.replace("FMulticastScriptDelegate", "FMulticastDelegate")
+        if t == "FScriptDelegate":
+            t = "DelegateProperty"
+        t = re.sub(r"\b(?:TSubclassOf|TSoftClassPtr)<[^>]+>", "UClass*", t)
+        t = re.sub(
+            r"\b(?:TSoftObjectPtr|TWeakObjectPtr|TEncryptedObjectPtr|TLazyObjectPtr)<([^<>]+)>",
+            r"\1*",
+            t,
+        )
+        if t.startswith("TSet<") and t.endswith(">"):
+            t = "SetProperty"
+        return t
+
     def _normalize_type(
         self,
         t: str,
         is_latest: bool = False,
         paired_latest: Optional[Set[str]] = None,
     ) -> str:
+        t = self._canonicalize_dumper_type(t)
+
         def repl(m: re.Match) -> str:
             prefix = m.group(1) or ""
             obf = m.group(2)
@@ -497,7 +515,8 @@ class StructDiffer:
         return res
 
     def _generic_normalize_type(self, t: str, is_latest: bool) -> str:
-        res = re.sub(r"([EFUA]?)_[0-9a-fA-F]{10}", r"\1_OBF", t)
+        res = self._canonicalize_dumper_type(t)
+        res = re.sub(r"([EFUA]?)_[0-9a-fA-F]{10}", r"\1_OBF", res)
         target_map = self.latest_structs if is_latest else self.prev_structs
         for m_c in re.finditer(r"\b([FUA])([A-Z]\w+)", res):
             cand = m_c.group(2)
@@ -520,15 +539,23 @@ class StructDiffer:
             return p_bitfield and l_bitfield
         if p_type == l_type:
             return True
-        if self._normalize_type(p_type, is_latest=False) == self._normalize_type(l_type, is_latest=True):
+        p_norm = self._normalize_type(p_type, is_latest=False)
+        l_norm = self._normalize_type(l_type, is_latest=True)
+        if p_norm == l_norm:
+            return True
+        if (p_norm == f"E{l_norm}" and l_norm and l_norm[0].isupper()) or (
+            l_norm == f"E{p_norm}" and p_norm and p_norm[0].isupper()
+        ):
             return True
         if p_type in ("float", "double") and l_type in ("float", "double"):
+            return True
+        if p_type in ("uint8_t", "bool") and l_type in ("uint8_t", "bool") and p_size == 1 and l_size == 1:
             return True
         if "int" in p_type and "int" in l_type and p_size == l_size:
             return True
 
-        p_gen = re.sub(r"([EFUA]?)_[0-9a-fA-F]{10}", r"\1_OBF", p_type)
-        l_gen = re.sub(r"([EFUA]?)_[0-9a-fA-F]{10}", r"\1_OBF", l_type)
+        p_gen = re.sub(r"([EFUA]?)_[0-9a-fA-F]{10}", r"\1_OBF", self._canonicalize_dumper_type(p_type))
+        l_gen = re.sub(r"([EFUA]?)_[0-9a-fA-F]{10}", r"\1_OBF", self._canonicalize_dumper_type(l_type))
         if p_gen == l_gen:
             return True
 
@@ -889,6 +916,38 @@ class StructDiffer:
                             ):
                                 record_match(pi, li)
 
+        def run_neighbor_propagation():
+            if latest_s.clean_name.endswith("_C"):
+                return
+            changed_neighbor = True
+            while changed_neighbor:
+                changed_neighbor = False
+                for pi_a, li_a in list(matched_pairs):
+                    p_anchor = p_props[pi_a]
+                    l_anchor = l_props[li_a]
+                    for step in (-1, 1):
+                        pi_n = pi_a + step
+                        li_n = li_a + step
+                        if 0 <= pi_n < len(p_props) and 0 <= li_n < len(l_props):
+                            if pi_n not in used_p and li_n not in used_l:
+                                p_n = p_props[pi_n]
+                                l_n = l_props[li_n]
+                                if (p_n.offset - p_anchor.offset) == (l_n.offset - l_anchor.offset) and p_n.mask == l_n.mask:
+                                    if self._is_type_compatible(
+                                        p_n.type,
+                                        l_n.type,
+                                        p_n.is_bitfield,
+                                        l_n.is_bitfield,
+                                        p_n.size,
+                                        l_n.size,
+                                    ):
+                                        record_match(pi_n, li_n)
+                                        changed_neighbor = True
+
+        # Run high-precision exact-delta neighbor propagation before fuzzy type-sequence alignment on shuffled structs
+        if is_shuffled:
+            run_neighbor_propagation()
+
         # Pass 3: Normalized type-sequence alignment within monotonic intervals
         p_types = [self._normalize_type(p.type, is_latest=False) for p in p_props]
         l_types = [self._normalize_type(p.type, is_latest=True) for p in l_props]
@@ -962,30 +1021,31 @@ class StructDiffer:
                         record_match(pi, li)
 
             # Pass 5: Adjacent neighbor relative-offset propagation from matched anchors (handles paired fields in shuffled structs)
-            changed_neighbor = True
-            while changed_neighbor:
-                changed_neighbor = False
-                for pi_a, li_a in list(matched_pairs):
-                    p_anchor = p_props[pi_a]
-                    l_anchor = l_props[li_a]
-                    for step in (-1, 1):
-                        pi_n = pi_a + step
-                        li_n = li_a + step
-                        if 0 <= pi_n < len(p_props) and 0 <= li_n < len(l_props):
-                            if pi_n not in used_p and li_n not in used_l:
-                                p_n = p_props[pi_n]
-                                l_n = l_props[li_n]
-                                if (p_n.offset - p_anchor.offset) == (l_n.offset - l_anchor.offset) and p_n.mask == l_n.mask:
-                                    if self._is_type_compatible(
-                                        p_n.type,
-                                        l_n.type,
-                                        p_n.is_bitfield,
-                                        l_n.is_bitfield,
-                                        p_n.size,
-                                        l_n.size,
-                                    ):
-                                        record_match(pi_n, li_n)
-                                        changed_neighbor = True
+            run_neighbor_propagation()
+
+
+def _usmap_type_matches_header(u_prop: UsmapProperty, h_prop: PropertyInfo) -> bool:
+    tid = u_prop.type_info.get("type_id")
+    t = h_prop.type
+    if tid == 1:  # Bool
+        return h_prop.is_bitfield or t in ("bool", "uint8_t")
+    if tid == 3:  # Float
+        return t in ("float", "double")
+    if tid == 2:  # Int
+        return "int" in t
+    if tid == 4:  # Object (note: PUBG USMAP also serializes UFunctions with type_id=4, arr_dim=1)
+        if t.startswith(("TArray<", "TMap<", "TSet<")):
+            return False
+        return "*" in t or t.startswith(("TSubclassOf<", "TSoftClassPtr<", "TSoftObjectPtr<", "TWeakObjectPtr<", "TEncryptedObjectPtr<"))
+    if tid == 8:  # Array
+        return t.startswith("TArray<")
+    if tid == 24:  # Map
+        return t.startswith("TMap<")
+    if tid == 25:  # Set
+        return t.startswith("TSet<") or t == "SetProperty"
+    if tid == 9:  # Struct
+        return not h_prop.is_bitfield and "*" not in t and not t.startswith("TArray<") and not t.startswith("TMap<")
+    return True
 
 
 def diff_usmap_to_sdk(
@@ -1018,6 +1078,8 @@ def diff_usmap_to_sdk(
                         and clean_name.strip()
                         and not clean_name.startswith("*")
                         and not clean_name.startswith("_")
+                        and not clean_name.startswith("OnRep_")
+                        and _usmap_type_matches_header(u_p, h_p)
                     ):
                         name = clean_name.strip()
                         if name not in used_names:
@@ -1035,6 +1097,8 @@ def diff_usmap_to_sdk(
                             and clean_name.strip()
                             and not clean_name.startswith("*")
                             and not clean_name.startswith("_")
+                            and not clean_name.startswith("OnRep_")
+                            and _usmap_type_matches_header(u_p, h_p)
                         ):
                             name = clean_name.strip()
                             if name not in used_names:

@@ -86,16 +86,54 @@ class StructInfo:
 
 class HeaderParser:
     PROP_PATTERN = re.compile(
-        r"^([A-Za-z0-9_<>:,\s\*]+?)\s+(\w+)(?:\[(\d+)\])?(?:\s*:\s*\d+)?;\s*//\s*(0x[0-9A-Fa-f]+)(?:\((0x[0-9A-Fa-f]+)\))?(?:\s*mask\s*(0x[0-9A-Fa-f]+))?"
+        r"^([A-Za-z0-9_<>:,\s\*\-]+?)\s+([A-Za-z0-9_*\-]+)(?:\[(0x[0-9A-Fa-f]+|\d+)\])?(?:\s*:\s*(\d+))?;\s*//\s*(0x[0-9A-Fa-f]+)(?:\((0x[0-9A-Fa-f]+)\))?(?:\s*mask\s*(0x[0-9A-Fa-f]+))?"
     )
     STRUCT_PATTERN = re.compile(
-        r"(?:struct|class) (?:alignas\(\d+\) )?(\w+)(?:\s*:\s*(?:public\s+)?(\w+))?[^{]*\{([^}]+)\}"
+        r"^(?:struct|class)\s+(?:alignas\(\d+\)\s+)?([A-Za-z0-9_*\-]+)(?:\s*:\s*(?:public\s+)?([A-Za-z0-9_*\-]+))?[^{;]*\{([^}]*)\}",
+        re.MULTILINE,
     )
+    INT_TYPE_MAP = {
+        "int8": "int8_t",
+        "uint8": "uint8_t",
+        "int16": "int16_t",
+        "uint16": "uint16_t",
+        "int32": "int32_t",
+        "uint32": "uint32_t",
+        "int64": "int64_t",
+        "uint64": "uint64_t",
+    }
 
     def __init__(self, sdk_dump_path: str):
         self.sdk_dump_path = sdk_dump_path
         self.structs: Dict[str, StructInfo] = {}
         self.raw_structs: Dict[str, StructInfo] = {}
+
+    @staticmethod
+    def _normalize_struct_name(name: Optional[str]) -> Optional[str]:
+        if not name:
+            return name
+        return re.sub(r"^([EFUA])\*([0-9a-fA-F]{10})$", r"\1_\2", name)
+
+    @staticmethod
+    def _normalize_prop_name(name: str) -> str:
+        if name.startswith("*") and len(name) == 11 and all(c in "0123456789abcdefABCDEF" for c in name[1:]):
+            return f"_{name[1:]}"
+        return name
+
+    @classmethod
+    def _normalize_prop_type(cls, prop_type: str, is_bitfield: bool) -> str:
+        if is_bitfield and prop_type == "char":
+            return "bool"
+        t = re.sub(r"\benum\s+(?:class\s+)?\*([0-9a-fA-F]{10})\b", r"E_\1", prop_type)
+        t = re.sub(r"\b(?:struct|class|enum\s+class|enum)\s+", "", t)
+        t = re.sub(r"([EFUA])\*([0-9a-fA-F]{10})", r"\1_\2", t)
+        t = re.sub(r"(?<![A-Za-z0-9_])\*([0-9a-fA-F]{10})", r"E_\1", t)
+        t = re.sub(
+            r"\b(u?int(?:8|16|32|64))\b",
+            lambda m: cls.INT_TYPE_MAP[m.group(1)],
+            t,
+        )
+        return t.strip()
 
     def parse(self) -> Dict[str, StructInfo]:
         if not os.path.exists(self.sdk_dump_path):
@@ -115,41 +153,82 @@ class HeaderParser:
                     module_name = file.split("_")[0] if "_" in file else file.replace(".h", "")
                     self._parse_header_file(file_path, module_name)
 
+        self._deduplicate_inherited_props()
+
         return self.structs
+
+    def _deduplicate_inherited_props(self):
+        ancestor_cache: Dict[str, set] = {}
+
+        def get_ancestor_props(raw_name: str) -> set:
+            if raw_name in ancestor_cache:
+                return ancestor_cache[raw_name]
+            res = set()
+            seen = {raw_name}
+            cur = self.raw_structs.get(raw_name)
+            sup_name = cur.raw_super if cur else None
+            while sup_name and sup_name in self.raw_structs and sup_name not in seen:
+                seen.add(sup_name)
+                sup_obj = self.raw_structs[sup_name]
+                for p in sup_obj.props:
+                    res.add((p.offset, p.name))
+                sup_name = sup_obj.raw_super
+            ancestor_cache[raw_name] = res
+            return res
+
+        for raw_name, struct_obj in self.raw_structs.items():
+            if not struct_obj.props or not struct_obj.raw_super:
+                continue
+            anc_props = get_ancestor_props(raw_name)
+            if anc_props and all((p.offset, p.name) in anc_props for p in struct_obj.props):
+                struct_obj.props = []
 
     def _parse_header_file(self, file_path: str, module: str):
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             content = f.read()
 
         for match in self.STRUCT_PATTERN.finditer(content):
-            raw_name = match.group(1)
-            raw_super = match.group(2)
+            raw_name = self._normalize_struct_name(match.group(1))
+            raw_super = self._normalize_struct_name(match.group(2))
             body = match.group(3)
 
             props: List[PropertyInfo] = []
+            bit_cursor: Dict[int, int] = {}
             for line in body.split("\n"):
                 line = line.strip()
-                if not line or line.startswith("struct ") or line.startswith("class ") or line.startswith("union "):
+                if not line or "// 0x" not in line or line.startswith("//"):
                     continue
-                if "UnknownData" in line or "BITFIELD" in line or " pad_" in line:
+                if "UnknownData" in line or "BITFIELD" in line:
                     continue
 
                 prop_match = self.PROP_PATTERN.match(line)
                 if prop_match:
                     prop_type = prop_match.group(1).strip()
                     prop_name = prop_match.group(2).strip()
-                    if prop_name.startswith("pad_"):
+                    arr_dim = int(prop_match.group(3), 0) if prop_match.group(3) else 1
+                    bit_width = int(prop_match.group(4)) if prop_match.group(4) else 0
+                    offset = int(prop_match.group(5), 16)
+                    size = int(prop_match.group(6), 16) if prop_match.group(6) else 0
+                    explicit_mask = int(prop_match.group(7), 16) if prop_match.group(7) else 0
+
+                    if bit_width > 0:
+                        bit_pos = bit_cursor.get(offset, 0)
+                        mask = explicit_mask if explicit_mask > 0 else (((1 << bit_width) - 1) << bit_pos)
+                        bit_cursor[offset] = bit_pos + bit_width
+                    else:
+                        mask = explicit_mask
+
+                    if prop_name.startswith("pad_") or " pad_" in line:
                         continue
-                    arr_dim = int(prop_match.group(3)) if prop_match.group(3) else 1
-                    offset = int(prop_match.group(4), 16)
-                    size = int(prop_match.group(5), 16) if prop_match.group(5) else 0
-                    mask = int(prop_match.group(6), 16) if prop_match.group(6) else 0
-                    is_bitfield = mask > 0 or (" : " in line and "mask" in line)
+
+                    is_bitfield = mask > 0 or bit_width > 0 or (" : " in line and "mask" in line)
+                    norm_name = self._normalize_prop_name(prop_name)
+                    norm_type = self._normalize_prop_type(prop_type, is_bitfield)
 
                     props.append(
                         PropertyInfo(
-                            name=prop_name,
-                            prop_type=prop_type,
+                            name=norm_name,
+                            prop_type=norm_type,
                             offset=offset,
                             size=size,
                             mask=mask,
