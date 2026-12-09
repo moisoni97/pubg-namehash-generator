@@ -474,9 +474,10 @@ class StructDiffer:
         t = t.replace("FMulticastScriptDelegate", "FMulticastDelegate")
         if t == "FScriptDelegate":
             t = "DelegateProperty"
-        t = re.sub(r"\b(?:TSubclassOf|TSoftClassPtr)<[^>]+>", "UClass*", t)
+        t = re.sub(r"\bTEnumAsByte<([^<>]+)>", r"\1", t)
+        t = re.sub(r"\b(?:TSubclassOf|TSoftClassPtr|TAssetSubclassOf)<[^>]+>", "UClass*", t)
         t = re.sub(
-            r"\b(?:TSoftObjectPtr|TWeakObjectPtr|TEncryptedObjectPtr|TLazyObjectPtr)<([^<>]+)>",
+            r"\b(?:TSoftObjectPtr|TWeakObjectPtr|TEncryptedObjectPtr|TLazyObjectPtr|TAssetPtr)<([^<>]+)>",
             r"\1*",
             t,
         )
@@ -713,6 +714,7 @@ class StructDiffer:
                     and clean_name.strip()
                     and not clean_name.startswith("*")
                     and not clean_name.startswith("_")
+                    and not clean_name.startswith("OnRep_")
                 ):
                     valid_name = clean_name.strip()
                     if valid_name in existing_clean:
@@ -759,6 +761,39 @@ class StructDiffer:
                 ):
                     record_match(pi, li)
 
+        # Pass 0.5: Unique rare-type anchors before offset propagation
+        p_norm_pre = [self._normalize_type(p.type, is_latest=False) for p in p_props]
+        l_norm_pre = [self._normalize_type(p.type, is_latest=True) for p in l_props]
+        p_pre_counts: Dict[str, int] = {}
+        for t in p_norm_pre:
+            p_pre_counts[t] = p_pre_counts.get(t, 0) + 1
+        l_pre_counts: Dict[str, int] = {}
+        for t in l_norm_pre:
+            l_pre_counts[t] = l_pre_counts.get(t, 0) + 1
+
+        rare_anchors0, is_shuffled_pre = self._compute_monotonic_anchors(p_props, l_props, matched_pairs)
+        for pi, pt in enumerate(p_norm_pre):
+            if pi in used_p or pt in self.COMMON_PRIMITIVE_TYPES or pt in ("UClass*", "UObject*", "AActor*") or "_OBF" in pt:
+                continue
+            if p_pre_counts.get(pt) == 1 and l_pre_counts.get(pt) == 1:
+                li = l_norm_pre.index(pt)
+                if li in used_l:
+                    continue
+                if not is_shuffled_pre:
+                    if any((pi < ap and li > al) or (pi > ap and li < al) for ap, al in rare_anchors0):
+                        continue
+                p_prop = p_props[pi]
+                l_prop = l_props[li]
+                if self._is_type_compatible(
+                    p_prop.type,
+                    l_prop.type,
+                    p_prop.is_bitfield,
+                    l_prop.is_bitfield,
+                    p_prop.size,
+                    l_prop.size,
+                ):
+                    record_match(pi, li)
+
         # Compute monotonic anchor chain and whether the struct is layout-shuffled
         anchors, is_shuffled = self._compute_monotonic_anchors(p_props, l_props, matched_pairs)
 
@@ -769,14 +804,14 @@ class StructDiffer:
                 if is_shuffled:
                     return []
                 base_delta = l_props[0].offset - p_props[0].offset
-                return [(-1, -1, base_delta, len(p_props), len(l_props), base_delta)]
+                return [(-1, -1, base_delta, len(p_props), len(l_props), None)]
 
             intervals = []
             first_pi, first_li = curr_anchors[0]
             first_delta = l_props[first_li].offset - p_props[first_pi].offset
             if first_pi > 0 and first_li > 0 and not is_shuffled:
                 base_delta = l_props[0].offset - p_props[0].offset
-                intervals.append((-1, -1, base_delta, first_pi, first_li, first_delta))
+                intervals.append((-1, -1, base_delta if base_delta == first_delta else None, first_pi, first_li, first_delta))
 
             for k in range(len(curr_anchors) - 1):
                 pa, la = curr_anchors[k]
@@ -793,13 +828,14 @@ class StructDiffer:
             last_delta = l_props[last_li].offset - p_props[last_pi].offset
             if last_pi < len(p_props) - 1 and last_li < len(l_props) - 1:
                 if not is_shuffled or (len(curr_anchors) >= 2 and (l_props[curr_anchors[-2][1]].offset - p_props[curr_anchors[-2][0]].offset) == last_delta):
-                    intervals.append((last_pi, last_li, last_delta, len(p_props), len(l_props), last_delta))
+                    intervals.append((last_pi, last_li, last_delta, len(p_props), len(l_props), None))
 
             return intervals
 
         # Pass 1: Anchor-Guided Local-Delta Offset Alignment
         for pa, la, da, pb, lb, db in get_monotonic_intervals():
-            if da is not None and da == db:
+            is_bounded = pa >= 0 and pb < len(p_props)
+            if is_bounded and da is not None and da == db:
                 # Uniform offset shift across the entire interval
                 p_sub_map = {
                     (p_props[pi].offset + da, p_props[pi].mask): pi

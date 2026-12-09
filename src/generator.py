@@ -8,6 +8,11 @@ from .usmap_parser import parse_usmap, UsmapStruct
 from .ue_resolver import UEResolver
 from .struct_differ import StructDiffer, diff_usmap_to_sdk, VersionTransition
 from .input_scanner import InputAssetScanner
+from .reference_aligner import (
+    CleanSDKReferenceAligner,
+    load_clean_sdk_reference,
+    parse_sdk_enums,
+)
 
 
 class NameHashGenerator:
@@ -32,6 +37,7 @@ class NameHashGenerator:
 
         self.asset_baseline_path = config.get("asset_baseline_path", "data/base_hashmap_assets.json")
         self.ue4_reference_path = config.get("ue4_reference_path", "")
+        self.clean_sdk_reference_path = config.get("clean_sdk_reference_path", "")
         self.custom_overrides_path = config.get("custom_overrides_path", "")
         self.usmap_path = config.get("usmap_path", "")
         self.input_dir = config.get("input_dir", "input")
@@ -64,27 +70,56 @@ class NameHashGenerator:
             usmap_structs = parse_usmap(self.usmap_path)
             print(f"      Parsed {len(usmap_structs)} reference structs from USMAP.")
 
+        clean_ref_structs: Dict[str, StructInfo] = {}
+        clean_ref_enums: Dict[str, List[str]] = {}
+        if self.clean_sdk_reference_path and os.path.exists(self.clean_sdk_reference_path):
+            print(f"\n[1b/6] Loading Clean Pre-Obfuscation SDK Reference: {os.path.basename(self.clean_sdk_reference_path)}...")
+            clean_ref_structs, clean_ref_enums = load_clean_sdk_reference(self.clean_sdk_reference_path)
+            print(f"       Loaded {len(clean_ref_structs)} clean reference structs and {len(clean_ref_enums)} enums.")
+
         ue_resolver = UEResolver(self.ue4_reference_path)
 
         prev_structs: Dict[str, StructInfo] = {}
+        prev_enums: Dict[str, Any] = {}
         prev_usmap_resolved: Dict[str, str] = {}
+        prev_ref_resolved: Dict[str, str] = {}
         prev_ue_resolved: Dict[str, str] = {}
         prev_resolved: Dict[str, str] = {}
         if self.previous_sdk_path and os.path.exists(self.previous_sdk_path):
             print(f"\n[2/6] Parsing Previous SDK: {os.path.basename(self.previous_sdk_path)}...")
             prev_structs = parse_sdk(self.previous_sdk_path)
-            print(f"      Parsed {len(prev_structs)} structs from Previous SDK.")
+            prev_enums = parse_sdk_enums(self.previous_sdk_path)
+            print(f"      Parsed {len(prev_structs)} structs and {len(prev_enums)} enums from Previous SDK.")
 
             if usmap_structs:
                 prev_usmap_resolved = diff_usmap_to_sdk(usmap_structs, prev_structs, self.base_map)
+            if clean_ref_structs:
+                prev_aligner = CleanSDKReferenceAligner(clean_ref_structs, prev_structs, clean_ref_enums, prev_enums)
+                prev_ref_resolved = prev_aligner.run()
+                print(
+                    f"      Clean Reference Aligner resolved {len(prev_ref_resolved)} hashes for Previous SDK "
+                    f"({len(prev_aligner.enum_resolved)} enums, {len(prev_aligner.enum_val_resolved)} enum values)."
+                )
             prev_ue_resolved = ue_resolver.resolve_engine_structs(prev_structs)
             prev_resolved = dict(prev_usmap_resolved)
+            prev_resolved.update(prev_ref_resolved)
             prev_resolved.update(prev_ue_resolved)
-            print(f"      Resolved {len(prev_resolved)} properties for Previous SDK from USMAP/BaseMap/UEResolver.")
+            print(f"      Resolved {len(prev_resolved)} properties for Previous SDK from USMAP/Reference/UEResolver.")
 
         print(f"\n[3/6] Parsing Latest SDK: {os.path.basename(self.latest_sdk_path)}...")
         latest_structs = parse_sdk(self.latest_sdk_path)
-        print(f"      Parsed {len(latest_structs)} structs from Latest SDK.")
+        latest_enums = parse_sdk_enums(self.latest_sdk_path)
+        print(f"      Parsed {len(latest_structs)} structs and {len(latest_enums)} enums from Latest SDK.")
+
+        latest_ref_resolved: Dict[str, str] = {}
+        if clean_ref_structs:
+            latest_aligner = CleanSDKReferenceAligner(clean_ref_structs, latest_structs, clean_ref_enums, latest_enums)
+            latest_ref_resolved = latest_aligner.run()
+            print(
+                f"      Clean Reference Aligner resolved {len(latest_ref_resolved)} hashes for Latest SDK "
+                f"({len(latest_aligner.struct_pairing)} paired structs, {len(latest_aligner.enum_resolved)} enums, "
+                f"{len(latest_aligner.enum_val_resolved)} enum values, {latest_aligner.dropped_conflicts} conflicts dropped)."
+            )
 
         print("\n[4/6] Resolving Standard UE4 Engine Reflection...")
         ue_resolved = ue_resolver.resolve_engine_structs(latest_structs)
@@ -92,13 +127,23 @@ class NameHashGenerator:
         print(f"      Resolved {len(ue_resolved)} properties via UE4 Engine Reflection.")
 
         print("\n[5/6] Performing Multi-SDK Structural Diffing & Lineage Tracking...")
+        prev_enum_obf = (
+            {e for e in prev_enums if e.startswith("*") and len(e) == 11}
+            | {v for _, vals in prev_enums.values() for v in vals if v.startswith("*") and len(v) == 11}
+        )
+        latest_enum_obf = (
+            {e for e in latest_enums if e.startswith("*") and len(e) == 11}
+            | {v for _, vals in latest_enums.values() for v in vals if v.startswith("*") and len(v) == 11}
+        )
         prev_obf = (
             {p.hash_key for s in prev_structs.values() for p in s.props if p.hash_key}
             | {s.hash_key for s in prev_structs.values() if s.hash_key}
+            | prev_enum_obf
         )
         latest_obf = (
             {p.hash_key for s in latest_structs.values() for p in s.props if p.hash_key}
             | {s.hash_key for s in latest_structs.values() if s.hash_key}
+            | latest_enum_obf
         )
         for h in (latest_obf - prev_obf):
             self.previous_output_map.pop(h, None)
@@ -106,6 +151,7 @@ class NameHashGenerator:
         known_combined = dict(self.base_map)
         known_combined.update(prev_usmap_resolved)
         known_combined.update(self.previous_output_map)
+        known_combined.update(prev_ref_resolved)
         known_combined.update(prev_ue_resolved)
 
         differ = StructDiffer(prev_structs, latest_structs, known_combined)
@@ -119,6 +165,7 @@ class NameHashGenerator:
             h: self.base_map[h] for h in latest_obf if h in self.base_map
         }
         self.latest_mappings.update(diff_resolved)
+        self.latest_mappings.update(latest_ref_resolved)
         self.latest_mappings.update(ue_resolved)
         self.latest_mappings.update(self.custom_overrides)
 
@@ -126,6 +173,7 @@ class NameHashGenerator:
         self.all_mappings.update(self.base_map)
         self.all_mappings.update(prev_usmap_resolved)
         self.all_mappings.update(self.previous_output_map)
+        self.all_mappings.update(prev_ref_resolved)
         self.all_mappings.update(prev_ue_resolved)
         self.all_mappings.update(differ.prev_resolved_mappings)
         self.all_mappings.update(self.latest_mappings)
@@ -185,7 +233,7 @@ class NameHashGenerator:
                 self.previous_output_map = {
                     k: v.strip()
                     for k, v in saved_map.items()
-                    if v and v.strip() and not v.startswith("*") and not v.startswith("_")
+                    if v and v.strip() and not v.startswith("*") and not v.startswith("_") and not v.startswith("OnRep_")
                 }
                 print(f"Loaded previous output database: {len(self.previous_output_map)} entries.")
             except Exception:

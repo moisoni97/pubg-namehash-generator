@@ -79,6 +79,7 @@ def main():
         "base_hashmap_path",
         "base_hashmaps_dir",
         "ue4_reference_path",
+        "clean_sdk_reference_path",
         "custom_overrides_path",
         "usmap_path",
         "input_dir",

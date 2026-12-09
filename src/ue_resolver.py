@@ -105,6 +105,10 @@ class UEResolver:
             ("FGuid", "StateId", 0x0000),
             ("UMaterialFunction*", "Function", 0x0010),
         ],
+        "MaterialParameterCollectionInfo": [
+            ("FGuid", "StateId", 0x0000),
+            ("UMaterialParameterCollection*", "ParameterCollection", 0x0010),
+        ],
         "ScalarParameterValue": [
             ("FMaterialParameterInfo", "ParameterInfo", 0x0000),
             ("float", "ParameterValue", 0x0010),
@@ -217,9 +221,14 @@ class UEResolver:
                 if len(s_props) == len(sig_props):
                     match_count = 0
                     for s_p, (sig_t, sig_n, sig_off) in zip(s_props, sig_props):
+                        if "*" in sig_t and "*" in s_p.type:
+                            sig_base = sig_t.rstrip("*").strip()
+                            ptr_ok = (sig_base in s_p.type) or (sig_base in ("UObject", "AActor", "USceneComponent", "UTexture") and ("*" in s_p.type))
+                        else:
+                            ptr_ok = False
                         type_compatible = (
                             s_p.type == sig_t
-                            or ("*" in sig_t and "*" in s_p.type)
+                            or ptr_ok
                             or ("Vector" in sig_t and "Vector" in s_p.type)
                             or ("int" in sig_t and "int" in s_p.type)
                             or (sig_t == "float" and s_p.type in ("float", "double"))

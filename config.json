@@ -7,6 +7,7 @@
     "data/base_hashmap_assets.json"
   ],
   "ue4_reference_path": "data/ue4_reference.json",
+  "clean_sdk_reference_path": "data/clean_sdk_reference.json.gz",
   "custom_overrides_path": "data/custom_overrides.json",
   "usmap_path": "data/usmap/TslGame_04_07_2026.usmap",
   "input_dir": "input",
